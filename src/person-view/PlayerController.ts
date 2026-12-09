@@ -16,6 +16,7 @@
  *       DOM 相关操作如进度展示、错误提示、启动渲染循环由外部处理）；
  *   9. playAnim(name, opts?) 把角色模型的动画切换为指定 clip（手动指定期间暂停自动状态机，
  *      releaseAnim() 恢复；animNames 可查询模型内置的 clip 名称）。
+ *   10. setPersonModel(url, opts?) 更换第三人称角色模型：加载成功后卸载旧模型并立即就位，失败则保留原模型。
  *
  * 用法：
  *   const player = new Player({ camera, config: CONFIG, collidersBounds });
@@ -24,6 +25,7 @@
  *   // 支持 Y-UP（默认）与 Z-UP：在 CONFIG 中传 upAxis: 'z' 即可，会同步到碰撞世界与角色模型
  *   await player.initialize(gltf.scene, { onProgress }); // 一步完成：登记碰撞体 → 加载角色模型 → 构建碰撞数据 → 定位出生点并就位
  *   player.clearColliders();                     // 需要更换碰撞体时清空后重新 initialize / refreshColliders
+ *   await player.setPersonModel('./NewChar.glb'); // 更换角色模型（传空字符串则隐藏角色）
  *   player.toggleView(false);                    // 手动切换视角（可选；内部已绑定 V 键随时切换）
  *                                                // isActive=true 强制进入第三人称、false 强制退出，不传则取反当前状态
  *   player.playAnim('wave', { loop: false });    // 手动播放指定 clip（暂停自动状态机）
@@ -37,7 +39,7 @@ import { CollisionWorld, type UpAxis, type Penetration } from './CollisionWorld'
 
 /** 穿透检测结果（转发 collision.ts 的类型，供 Player.findSpawn 使用） */
 export type { Penetration };
-import { Person, type AnimClipNames, type PlayActionOptions } from './PersonModel';
+import { Person, type AnimClipNames, type PlayActionOptions, type PersonAnimHandlers } from './PersonModel';
 import { Keyboard } from './KeyBind';
 
 /** 玩家体型常量（碰撞半径 / 身高 / 视线高度） */
@@ -152,6 +154,8 @@ export class Player {
   private _h1Idx: 1 | 2 = 2;
   /** 第三人称角色（载入与姿态控制封装在 person.ts） */
   person: Person | null;
+  /** 更换 / 移除角色时暂存的动画事件订阅表（共享引用，换模型前注册的回调及其 off() 依然有效） */
+  private _personAnimHandlers: PersonAnimHandlers | null = null;
   /** 角色模型容器：需要被添加到 scene 的 Object3D（构造后由外部 scene.add(this.object3D)） */
   readonly object3D = new THREE.Group();
   spawnPoint = new THREE.Vector3(0, 2, 0);
@@ -254,6 +258,62 @@ export class Player {
     const spawn = opts.spawnPoint;
     this.spawnPoint = (spawn && this.isSpawnValid(spawn)) ? spawn : this.findSpawn();
     this.resetToSpawn();
+  }
+
+  /**
+   * 更换第三人称角色模型：先加载新模型，成功后卸载旧模型并立即同步到当前位置。
+   * 原模型上注册的动画事件订阅会转移到新模型继续生效（含旧 off() 取消订阅）。
+   * 加载失败时保留原模型与配置不变；传空字符串则移除角色（进入无角色模式）。
+   * @param url 新的角色模型地址（.glb）
+   * @param opts 可选覆盖：动画 clip 名称 / 缩放 / 原生朝向（不传则沿用当前配置）
+   * @returns 是否成功（空地址返回 true）
+   */
+  async setPersonModel(
+    url: string,
+    opts: { animClips?: AnimClipNames; personScale?: number; personFacing?: '+z' | '-z' } = {}
+  ): Promise<boolean> {
+    const animClips = opts.animClips ?? this.config.animClips;
+    const personScale = opts.personScale ?? this.config.personScale;
+    const personFacing = opts.personFacing ?? this.config.personFacing;
+
+    /* 暂存旧角色的动画事件订阅：与后续新实例共享同一份回调表，旧 off() 仍能取消订阅 */
+    if (this.person) this._personAnimHandlers = this.person.getAnimHandlers();
+
+    if (!url) {
+      this.person?.dispose();
+      this.person = null;
+      this.config.charUrl = '';
+      return true;
+    }
+
+    const next = new Person({
+      url,
+      parent: this.object3D,
+      walkSpeed: this.config.walkSpeed,
+      upAxis: this.upAxis,
+      animClips,
+      scale: personScale,
+      facing: personFacing
+    });
+    /* 提前恢复：新模型 load() 触发的首个动画事件也能被原有订阅者收到 */
+    if (this._personAnimHandlers) next.restoreAnimHandlers(this._personAnimHandlers);
+    try {
+      await next.load();
+    } catch (err) {
+      console.warn('角色模型加载失败，保留原模型', err);
+      next.dispose();
+      return false;
+    }
+
+    /* 新模型加载成功后再卸载旧模型，避免中途失败导致角色消失 */
+    this.person?.dispose();
+    this.person = next;
+    this.config.charUrl = url;
+    this.config.animClips = animClips;
+    this.config.personScale = personScale;
+    this.config.personFacing = personFacing;
+    this.person.update(0, this, false);   // 立即同步到当前位置，避免停留在原点
+    return true;
   }
 
   /**

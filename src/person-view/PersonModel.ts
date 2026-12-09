@@ -120,6 +120,9 @@ export interface PersonAnimEvent {
 /** 动画事件回调 */
 export type PersonAnimHandler = (event: PersonAnimEvent) => void;
 
+/** 动画事件回调表（可在 Person 实例间共享，保证更换模型前后的 off() 都作用于同一份表） */
+export type PersonAnimHandlers = Partial<Record<PersonAnimEventType, PersonAnimHandler[]>>;
+
 export class Person {
   url: string;
   /** 角色模型根节点挂载到的父对象 */
@@ -146,7 +149,7 @@ export class Person {
   /** 模型原生朝向约定 */
   facing: '+z' | '-z';
   /** 动画事件回调表（事件类型 -> 回调列表） */
-  private _animHandlers: Partial<Record<PersonAnimEventType, PersonAnimHandler[]>> = {};
+  private _animHandlers: PersonAnimHandlers = {};
 
   constructor({ url, parent, walkSpeed, upAxis = 'y', animClips, scale = 1, facing = '+z' }: PersonOptions) {
     this.url = url;
@@ -180,6 +183,16 @@ export class Person {
     const i = list.indexOf(handler);
     if (i >= 0) list.splice(i, 1);
     if (!list.length) delete this._animHandlers[type];
+  }
+
+  /** 取出现有动画事件订阅表（更换模型时暂存；返回引用，原 off() 仍作用于同一份表） */
+  getAnimHandlers(): PersonAnimHandlers {
+    return this._animHandlers;
+  }
+
+  /** 恢复动画事件订阅表（与旧实例共享引用，保证换模型前注册的回调与 off() 继续有效） */
+  restoreAnimHandlers(handlers: PersonAnimHandlers): void {
+    this._animHandlers = handlers;
   }
 
   /** 派发动画事件（无订阅者时直接返回，零开销；回调内的订阅变更不影响本次派发） */
@@ -298,6 +311,36 @@ export class Person {
     this.mixer = mixer;
     this.actions = actions;
     this.setAction(this.animClips.idle, 0);
+  }
+
+  /** 卸载模型：停止动画、从父节点移除并释放几何体 / 材质 / 纹理（更换模型时调用） */
+  dispose(): void {
+    if (this.mixer) {
+      this.mixer.removeEventListener('loop', this._onMixerLoop);
+      this.mixer.removeEventListener('finished', this._onMixerFinished);
+      this.mixer.stopAllAction();
+      this.mixer.uncacheRoot(this.mixer.getRoot());
+      this.mixer = null;
+    }
+    this.actions = {};
+    this.current = null;
+    if (this.root) {
+      this.root.removeFromParent();
+      this.root.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.geometry?.dispose();
+        const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of materials) {
+          if (!mat) continue;
+          for (const value of Object.values(mat)) {
+            if ((value as THREE.Texture)?.isTexture) (value as THREE.Texture).dispose();
+          }
+          mat.dispose();
+        }
+      });
+      this.root = null;
+    }
   }
 
   /**
