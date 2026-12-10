@@ -10,7 +10,8 @@
  *   6. exitThirdPerson() 退出第三人称 / enterThirdPerson() 恢复第三人称（OrbitControls
  *      的创建销毁由外部经 onViewToggle 回调处理；FOV 在激活时从相机读取、退出时恢复）；
  *   7. toggleView(isActive?) 切换第三人称 / OrbitControls 视角（已绑定 V 键，任何模式下均可用；
- *      isActive=true 强制进入、false 强制退出，不传则取反当前状态）；
+ *      isActive=true 强制进入、false 强制退出，不传则取反当前状态；
+ *      构造时传入 dom 则在构造及重新进入第三人称时自动绑定鼠标视角输入）；
  *   8. initialize(object3d, opts?) 封装初始化流程：登记碰撞体 → 加载角色模型 → 构建碰撞数据 → 定位出生点并就位
  *      （opts.spawnPoint 指定出生点，合法时直接使用，否则回退到 findSpawn 自动寻找；
  *       DOM 相关操作如进度展示、错误提示、启动渲染循环由外部处理）；
@@ -19,7 +20,7 @@
  *   10. setPersonModel(url, opts?) 更换第三人称角色模型：加载成功后卸载旧模型并立即就位，失败则保留原模型。
  *
  * 用法：
- *   const player = new Player({ camera, config: CONFIG, collidersBounds });
+ *   const player = new Player({ camera, config: CONFIG, collidersBounds, dom: renderer.domElement });
  *   scene.add(player.object3D);                 // 角色模型容器由外部挂到场景
  *   // collidersBounds（THREE.Box3）为碰撞世界初始包围盒，需在场景与碰撞体就绪后计算传入
  *   // 支持 Y-UP（默认）与 Z-UP：在 CONFIG 中传 upAxis: 'z' 即可，会同步到碰撞世界与角色模型
@@ -109,6 +110,8 @@ export interface PlayerOptions {
   config: GameConfig;
   /** 碰撞世界初始包围盒（世界范围，用于出生点探测与掉出场景保护） */
   collidersBounds: THREE.Box3;
+  /** 鼠标视角监听的 DOM 元素（可选，如 renderer.domElement）：传入后构造及重新进入第三人称时自动绑定鼠标视角输入 */
+  dom?: HTMLElement;
   /** 视角模式切换回调（true=激活玩家第三人称控制，false=退出，交由外部 OrbitControls 处理） */
   onViewToggle?: (isActive: boolean) => void;
 }
@@ -191,8 +194,16 @@ export class Player {
   private _unbinds: Array<() => void> = [];
   /** KeyV（视角切换）的取消订阅函数：该键在任何模式下都保持有效 */
   private _unbindToggle: (() => void) | null = null;
+  /** 鼠标视角控制是否启用（Esc 暂停，点击 dom 恢复） */
+  private mouseLookEnabled = true;
+  /** 鼠标视角事件解绑函数（重复绑定时先解绑旧监听） */
+  private _unbindInput: (() => void) | null = null;
+  /** 构造选项传入的 dom（重新进入第三人称时自动恢复鼠标视角绑定） */
+  private dom: HTMLElement | null = null;
+  /** 启用第三人称（构造 / toggleView）时记录的鼠标样式，disable 时恢复 */
+  private savedCursor: string | null = null;
 
-  constructor({ camera, config, collidersBounds, onViewToggle }: PlayerOptions) {
+  constructor({ camera, config, collidersBounds, dom, onViewToggle }: PlayerOptions) {
     /* 合并默认值：传入项优先（charUrl / animClips 为必填，不经默认合并） */
     this.config = { ...DEFAULT_CONFIG, ...config };
     this.collision = new CollisionWorld({
@@ -211,6 +222,7 @@ export class Player {
     this.fovBase = camera.fov;
     this.fovCurrent = camera.fov;
     this.onViewToggle = onViewToggle ?? null;
+    this.dom = dom ?? null;
 
     /* 上轴配置：同步到自身的派生量与角色模型（碰撞世界已在构造时传入 upAxis） */
     this.upAxis = this.config.upAxis;
@@ -223,6 +235,7 @@ export class Player {
       : null;
 
     this.bindInput();
+    if (this.dom) this.setupInput(this.dom);
   }
 
   /**
@@ -453,6 +466,47 @@ export class Player {
     this.pitch = Math.max(-lim, Math.min(lim, this.pitch));
   }
 
+  private setupInput(dom: HTMLElement): () => void {
+    this._unbindInput?.();
+    this.dom = dom;
+    this.savedCursor = dom.style.cursor;   // 记录启用前的鼠标样式，disable 时恢复
+
+    const onPointerMove = (e: PointerEvent): void => {
+      if (!this.mouseLookEnabled) return;
+      this.look(e.movementX, e.movementY);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.code !== 'Escape' && e.key !== 'Escape') return;
+      this.mouseLookEnabled = false;
+      dom.style.cursor = 'auto';   // 暂停控制时显示鼠标
+      if (document.pointerLockElement) document.exitPointerLock();
+    };
+    const onClick = (): void => {
+      this.mouseLookEnabled = true;
+      dom.style.cursor = 'none';   // 恢复控制时隐藏鼠标
+    };
+
+    dom.addEventListener('pointermove', onPointerMove);
+    dom.addEventListener('click', onClick);
+    window.addEventListener('keydown', onKeyDown);
+    dom.style.cursor = 'none';
+
+    const unbind = (): void => {
+      dom.removeEventListener('pointermove', onPointerMove);
+      dom.removeEventListener('click', onClick);
+      window.removeEventListener('keydown', onKeyDown);
+      dom.style.cursor = this.savedCursor ?? '';
+      if (this._unbindInput === unbind) {
+        this._unbindInput = null;
+        this.dom = null;
+        this.savedCursor = null;
+      }
+    };
+    this._unbindInput = unbind;
+    this.mouseLookEnabled = true;
+    return unbind;
+  }
+
   /* ================= 第三人称 / three 默认交互切换 ================= */
 
   /**
@@ -476,6 +530,8 @@ export class Player {
 
     /* 释放指针锁定（main.ts 的 pointerlockchange 已按 isActive 守卫，不会弹出暂停遮罩） */
     if (document.pointerLockElement) document.exitPointerLock();
+    /* disable PlayerController 时恢复启用前记录的鼠标样式 */
+    if (this.dom && this.savedCursor !== null) this.dom.style.cursor = this.savedCursor;
 
     this.onViewToggle?.(false);
   }
@@ -500,6 +556,7 @@ export class Player {
     }
 
     this.bindInput();
+    if (this.dom) this.setupInput(this.dom);   // 重新进入第三人称时恢复鼠标视角输入
     this.updateCamera(1);   // 立即让相机回到角色身后的第三人称机位
   }
 
