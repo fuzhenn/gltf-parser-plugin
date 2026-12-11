@@ -194,7 +194,7 @@ export class Player {
   private _unbinds: Array<() => void> = [];
   /** KeyV（视角切换）的取消订阅函数：该键在任何模式下都保持有效 */
   private _unbindToggle: (() => void) | null = null;
-  /** 鼠标视角控制是否启用（Esc 暂停，点击 dom 恢复） */
+  /** 鼠标视角控制是否启用（Esc / 失去指针锁定暂停，点击 dom 恢复） */
   private mouseLookEnabled = true;
   /** 鼠标视角事件解绑函数（重复绑定时先解绑旧监听） */
   private _unbindInput: (() => void) | null = null;
@@ -458,7 +458,7 @@ export class Player {
    * @param dy 垂直位移（e.movementY）
    */
   look(dx: number, dy: number): void {
-    if (!this.isActive) return;   // 未激活时视角由 OrbitControls 接管
+    if (!this.isActive || !this.mouseLookEnabled) return;   // 未激活或 Esc 暂停时不允许转动视角
     const sens = this.config.lookSensitivity;
     this.yaw -= dx * sens;
     this.pitch -= dy * sens;
@@ -471,30 +471,50 @@ export class Player {
     this.dom = dom;
     this.savedCursor = dom.style.cursor;   // 记录启用前的鼠标样式，disable 时恢复
 
+    const pauseLook = (): void => {
+      this.mouseLookEnabled = false;
+      dom.style.cursor = 'auto';   // 暂停控制时显示鼠标
+    };
+    const resumeLook = (): void => {
+      if (!this.isActive) return;
+      this.mouseLookEnabled = true;
+      dom.style.cursor = 'none';   // 恢复控制时隐藏鼠标
+    };
+
     const onPointerMove = (e: PointerEvent): void => {
       if (!this.mouseLookEnabled) return;
       this.look(e.movementX, e.movementY);
     };
     const onKeyDown = (e: KeyboardEvent): void => {
       if (e.code !== 'Escape' && e.key !== 'Escape') return;
-      this.mouseLookEnabled = false;
-      dom.style.cursor = 'auto';   // 暂停控制时显示鼠标
+      pauseLook();
       if (document.pointerLockElement) document.exitPointerLock();
     };
     const onClick = (): void => {
-      this.mouseLookEnabled = true;
-      dom.style.cursor = 'none';   // 恢复控制时隐藏鼠标
+      resumeLook();
+    };
+
+    /* 指针锁定状态下浏览器会吞掉第一次 Esc 的 keydown，只触发 pointerlockchange 解锁。
+       因此把「失去指针锁定」也作为暂停信号，保证按一次 Esc 就停止相机。 */
+    let pointerLocked = document.pointerLockElement === dom;
+    const onPointerLockChange = (): void => {
+      const wasLocked = pointerLocked;
+      pointerLocked = document.pointerLockElement === dom;
+      if (wasLocked && !pointerLocked) pauseLook();
+      else if (!wasLocked && pointerLocked) resumeLook();   // 外部重新请求锁定时恢复
     };
 
     dom.addEventListener('pointermove', onPointerMove);
     dom.addEventListener('click', onClick);
     window.addEventListener('keydown', onKeyDown);
-    dom.style.cursor = 'none';
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    resumeLook();
 
     const unbind = (): void => {
       dom.removeEventListener('pointermove', onPointerMove);
       dom.removeEventListener('click', onClick);
       window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
       dom.style.cursor = this.savedCursor ?? '';
       if (this._unbindInput === unbind) {
         this._unbindInput = null;
@@ -503,7 +523,6 @@ export class Player {
       }
     };
     this._unbindInput = unbind;
-    this.mouseLookEnabled = true;
     return unbind;
   }
 
