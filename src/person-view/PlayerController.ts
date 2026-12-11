@@ -848,9 +848,9 @@ export class Player {
       _lookDir.set(-Math.sin(this.yaw) * cp, sp, -Math.cos(this.yaw) * cp);
     }
 
-    let dist = this.fly ? this.config.camDist * 1.6 : this.config.camDist;
+    let dist = this.config.camDist;
     /* 防穿墙：非飞行时从注视点向相机方向投射射线，有遮挡则拉近相机；飞行时相机可穿墙 */
-    if (!this.fly && this.collision.meshes.length) {
+    if (this.collision.meshes.length) {
       camRay.set(_focus, _rayDir.copy(_lookDir).negate());
       camRay.far = dist;
       camRay.near = 0;
