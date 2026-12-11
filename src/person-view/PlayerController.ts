@@ -194,7 +194,7 @@ export class Player {
   private _unbinds: Array<() => void> = [];
   /** KeyV（视角切换）的取消订阅函数：该键在任何模式下都保持有效 */
   private _unbindToggle: (() => void) | null = null;
-  /** 鼠标视角控制是否启用（Esc / 失去指针锁定暂停，点击 dom 恢复） */
+  /** 鼠标视角控制是否启用（仅指针锁定到 dom 时启用，Esc / 失去锁定暂停） */
   private mouseLookEnabled = true;
   /** 鼠标视角事件解绑函数（重复绑定时先解绑旧监听） */
   private _unbindInput: (() => void) | null = null;
@@ -473,12 +473,21 @@ export class Player {
 
     const pauseLook = (): void => {
       this.mouseLookEnabled = false;
-      dom.style.cursor = 'auto';   // 暂停控制时显示鼠标
+      if (this.isActive) dom.style.cursor = 'auto';   // 暂停控制时显示鼠标
     };
     const resumeLook = (): void => {
       if (!this.isActive) return;
       this.mouseLookEnabled = true;
-      dom.style.cursor = 'none';   // 恢复控制时隐藏鼠标
+      dom.style.cursor = 'none';   // 锁定后隐藏鼠标
+    };
+    const requestLook = (): void => {
+      if (!this.isActive || document.pointerLockElement === dom) return;
+      try {
+        /* requestPointerLock 必须由用户手势触发；失败时保持暂停，等待下一次点击重试 */
+        void Promise.resolve(dom.requestPointerLock()).catch(() => pauseLook());
+      } catch {
+        pauseLook();
+      }
     };
 
     const onPointerMove = (e: PointerEvent): void => {
@@ -491,24 +500,22 @@ export class Player {
       if (document.pointerLockElement) document.exitPointerLock();
     };
     const onClick = (): void => {
-      resumeLook();
+      requestLook();
     };
 
-    /* 指针锁定状态下浏览器会吞掉第一次 Esc 的 keydown，只触发 pointerlockchange 解锁。
-       因此把「失去指针锁定」也作为暂停信号，保证按一次 Esc 就停止相机。 */
-    let pointerLocked = document.pointerLockElement === dom;
+    /* 鼠标视角是否生效完全由指针锁定状态决定：点击 dom 只请求锁定，
+       锁定成功 / 解锁（包括浏览器吞掉 Esc keydown 的情况）统一由该事件处理。 */
     const onPointerLockChange = (): void => {
-      const wasLocked = pointerLocked;
-      pointerLocked = document.pointerLockElement === dom;
-      if (wasLocked && !pointerLocked) pauseLook();
-      else if (!wasLocked && pointerLocked) resumeLook();   // 外部重新请求锁定时恢复
+      if (document.pointerLockElement === dom) resumeLook();
+      else pauseLook();
     };
 
     dom.addEventListener('pointermove', onPointerMove);
     dom.addEventListener('click', onClick);
     window.addEventListener('keydown', onKeyDown);
     document.addEventListener('pointerlockchange', onPointerLockChange);
-    resumeLook();
+    if (document.pointerLockElement === dom) resumeLook();
+    else pauseLook();
 
     const unbind = (): void => {
       dom.removeEventListener('pointermove', onPointerMove);
