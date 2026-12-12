@@ -9,230 +9,141 @@ export type FeatureEdgePayload = {
   thresholdAngleDeg: number;
 };
 
-type EdgeAccum = {
-  v1: number;
-  v2: number;
-  nx: number;
-  ny: number;
-  nz: number;
-  n2x?: number;
-  n2y?: number;
-  n2z?: number;
-  triCount: number;
-};
+type Vec3 = [number, number, number];
 
-/** 嵌套 Map 查找/插入：外层存较小顶点索引，内层存较大顶点索引 */
-function getOrCreateEdge(
-  edges: Map<number, Map<number, EdgeAccum>>,
-  v1: number,
-  v2: number,
-  nx: number,
-  ny: number,
-  nz: number,
-): EdgeAccum {
-  const lo = v1 < v2 ? v1 : v2;
-  const hi = v1 < v2 ? v2 : v1;
-  let inner = edges.get(lo);
-  if (!inner) {
-    inner = new Map<number, EdgeAccum>();
-    edges.set(lo, inner);
-  }
-  let edge = inner.get(hi);
-  if (!edge) {
-    edge = { v1, v2, nx, ny, nz, triCount: 1 };
-    inner.set(hi, edge);
-    return edge;
-  }
-  edge.triCount++;
-  if (edge.n2x === undefined) {
-    edge.n2x = nx;
-    edge.n2y = ny;
-    edge.n2z = nz;
-  }
-  return edge;
+type EdgeData = {
+  index0: number;
+  index1: number;
+  normal: Vec3;
+} | null;
+
+// 与 three EdgesGeometry 一致：按 4 位小数量化顶点坐标作为边的哈希
+const PRECISION_POINTS = 4;
+const PRECISION = 10 ** PRECISION_POINTS;
+
+function hashVertex(positions: Float32Array, index: number): string {
+  const offset = index * 3;
+  return `${Math.round(positions[offset] * PRECISION)},${Math.round(
+    positions[offset + 1] * PRECISION,
+  )},${Math.round(positions[offset + 2] * PRECISION)}`;
 }
 
-/** 两面共享且法线夹角超阈值 → 特征边；单面边（瓦片切口/开放边界）不算 */
-function isFeatureEdge(edge: EdgeAccum, thresholdDot: number): boolean {
-  // n2x/n2y/n2z 总是同时赋值，此处仅满足 TS 收窄
-  if (edge.n2x === undefined || edge.n2y === undefined || edge.n2z === undefined) {
-    return false;
-  }
-  return edge.nx * edge.n2x + edge.ny * edge.n2y + edge.nz * edge.n2z < thresholdDot;
-}
-
-function computeBoundingDiagonal(positions: Float32Array): number {
-  let minX = Infinity;
-  let minY = Infinity;
-  let minZ = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let maxZ = -Infinity;
-  for (let i = 0; i < positions.length; i += 3) {
-    const x = positions[i];
-    const y = positions[i + 1];
-    const z = positions[i + 2];
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (z < minZ) minZ = z;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-    if (z > maxZ) maxZ = z;
-  }
-  return Math.sqrt(
-    (maxX - minX) * (maxX - minX) +
-      (maxY - minY) * (maxY - minY) +
-      (maxZ - minZ) * (maxZ - minZ),
-  );
-}
-
-/** 按坐标合并重复顶点，避免「每三角独立顶点」导致全部边被当作边界边 */
-function weldVerticesByPosition(
+/** 等价于 three Triangle.getNormal：(c - b) × (a - b)，零长度时返回零向量 */
+function computeTriangleNormal(
   positions: Float32Array,
-  indices: ArrayLike<number>,
-  epsilon: number,
-): { positions: Float32Array; indices: Uint32Array } {
-  const invEpsilon = 1 / epsilon;
-  const grid = new Map<number, Map<number, Map<number, number>>>();
-  // 预分配上界：焊接后顶点数 ≤ 原顶点数，索引长度与输入一致，避免动态数组装箱与扩容
-  const weldedPositions = new Float32Array(positions.length);
-  const weldedIndices = new Uint32Array(indices.length);
-  let vertexCount = 0;
+  ia: number,
+  ib: number,
+  ic: number,
+): Vec3 {
+  const ia3 = ia * 3;
+  const ib3 = ib * 3;
+  const ic3 = ic * 3;
 
-  for (let i = 0; i < indices.length; i++) {
-    const vi = indices[i];
-    const x = positions[vi * 3];
-    const y = positions[vi * 3 + 1];
-    const z = positions[vi * 3 + 2];
-    const gx = Math.round(x * invEpsilon);
-    const gy = Math.round(y * invEpsilon);
-    const gz = Math.round(z * invEpsilon);
+  const cbx = positions[ic3] - positions[ib3];
+  const cby = positions[ic3 + 1] - positions[ib3 + 1];
+  const cbz = positions[ic3 + 2] - positions[ib3 + 2];
+  const abx = positions[ia3] - positions[ib3];
+  const aby = positions[ia3 + 1] - positions[ib3 + 1];
+  const abz = positions[ia3 + 2] - positions[ib3 + 2];
 
-    let weldedIndex: number | undefined;
-    let xCell = grid.get(gx);
-    if (xCell) {
-      const yCell = xCell.get(gy);
-      if (yCell) weldedIndex = yCell.get(gz);
-    }
-    if (weldedIndex === undefined) {
-      weldedIndex = vertexCount;
-      if (!xCell) {
-        xCell = new Map<number, Map<number, number>>();
-        grid.set(gx, xCell);
-      }
-      let yCell = xCell.get(gy);
-      if (!yCell) {
-        yCell = new Map<number, number>();
-        xCell.set(gy, yCell);
-      }
-      yCell.set(gz, vertexCount);
-      weldedPositions[vertexCount * 3] = x;
-      weldedPositions[vertexCount * 3 + 1] = y;
-      weldedPositions[vertexCount * 3 + 2] = z;
-      vertexCount++;
-    }
-    weldedIndices[i] = weldedIndex;
-  }
+  const nx = cby * abz - cbz * aby;
+  const ny = cbz * abx - cbx * abz;
+  const nz = cbx * aby - cby * abx;
+  const lengthSq = nx * nx + ny * ny + nz * nz;
+  if (lengthSq === 0) return [0, 0, 0];
 
-  return {
-    // subarray 零拷贝截断；焊接结果仅函数内临时使用，尾部冗余无需回收
-    positions: weldedPositions.subarray(0, vertexCount * 3),
-    indices: weldedIndices,
-  };
+  const invLength = 1 / Math.sqrt(lengthSq);
+  return [nx * invLength, ny * invLength, nz * invLength];
+}
+
+function pushVertex(
+  vertices: number[],
+  positions: Float32Array,
+  index: number,
+): void {
+  const offset = index * 3;
+  vertices.push(
+    positions[offset],
+    positions[offset + 1],
+    positions[offset + 2],
+  );
 }
 
 /**
- * 在 Worker 内预计算特征边（阈值逻辑等价于 Three.js EdgesGeometry，但排除单面边：
- * 多瓦片切分时切口边会因缺相邻面被误判为边界边，故要求两边都有面才参与夹角判定）。
+ * 移植 three r187 EdgesGeometry：按量化后的顶点坐标配对有向边，
+ * 相邻面法线夹角超过阈值时输出该边，未配对的边（边界边）也会输出。
  *
- * 优化：嵌套 Map 替代字符串键、消除动态数组、内联访问器、两遍扫描法输出。
+ * @param rawPositions 顶点坐标（itemSize = 3）
+ * @param rawIndices 三角形索引；省略时按顶点顺序组成三角形
+ * @param thresholdAngleDeg 特征边夹角阈值（度）
  */
 export function buildFeatureEdgePositions(
   rawPositions: Float32Array,
-  rawIndices: ArrayLike<number>,
+  rawIndices?: ArrayLike<number>,
   thresholdAngleDeg = DEFAULT_FEATURE_EDGE_THRESHOLD_DEG,
 ): FeatureEdgePayload {
-  const weldEpsilon = Math.max(
-    computeBoundingDiagonal(rawPositions) * 1e-5,
-    1e-6,
-  );
-  const welded = weldVerticesByPosition(rawPositions, rawIndices, weldEpsilon);
-  const positions = welded.positions;
-  const indices = welded.indices;
+  const thresholdDot = Math.cos((Math.PI / 180) * thresholdAngleDeg);
+  const indexCount = rawIndices
+    ? rawIndices.length
+    : Math.floor(rawPositions.length / 3);
 
-  const thresholdDot = Math.cos(thresholdAngleDeg * (Math.PI / 180));
-  const edges = new Map<number, Map<number, EdgeAccum>>();
+  const edgeData = new Map<string, EdgeData>();
+  const vertices: number[] = [];
 
-  const triCount = Math.floor(indices.length / 3);
-  for (let t = 0; t < triCount; t++) {
-    const ia = indices[t * 3];
-    const ib = indices[t * 3 + 1];
-    const ic = indices[t * 3 + 2];
+  for (let i = 0; i < indexCount; i += 3) {
+    const ia = rawIndices ? rawIndices[i] : i;
+    const ib = rawIndices ? rawIndices[i + 1] : i + 1;
+    const ic = rawIndices ? rawIndices[i + 2] : i + 2;
 
-    const ax = positions[ia * 3];
-    const ay = positions[ia * 3 + 1];
-    const az = positions[ia * 3 + 2];
-    const bx = positions[ib * 3];
-    const by = positions[ib * 3 + 1];
-    const bz = positions[ib * 3 + 2];
-    const cx = positions[ic * 3];
-    const cy = positions[ic * 3 + 1];
-    const cz = positions[ic * 3 + 2];
+    const hashes = [hashVertex(rawPositions, ia), hashVertex(rawPositions, ib), hashVertex(rawPositions, ic)];
 
-    const abx = bx - ax;
-    const aby = by - ay;
-    const abz = bz - az;
-    const acx = cx - ax;
-    const acy = cy - ay;
-    const acz = cz - az;
-
-    let nx = aby * acz - abz * acy;
-    let ny = abz * acx - abx * acz;
-    let nz = abx * acy - aby * acx;
-    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
-    if (len > 0) {
-      nx /= len;
-      ny /= len;
-      nz /= len;
+    // 与 three 一致：量化后重合的顶点构成退化三角形，直接跳过
+    if (hashes[0] === hashes[1] || hashes[1] === hashes[2] || hashes[2] === hashes[0]) {
+      continue;
     }
 
-    getOrCreateEdge(edges, ia, ib, nx, ny, nz);
-    getOrCreateEdge(edges, ib, ic, nx, ny, nz);
-    getOrCreateEdge(edges, ic, ia, nx, ny, nz);
-  }
+    const normal = computeTriangleNormal(rawPositions, ia, ib, ic);
+    const indices = [ia, ib, ic];
 
-  // 两遍扫描：先计数精确分配，再写入
-  let edgeCount = 0;
-  for (const inner of edges.values()) {
-    for (const edge of inner.values()) {
-      if (isFeatureEdge(edge, thresholdDot)) edgeCount++;
+    for (let j = 0; j < 3; j++) {
+      const jNext = (j + 1) % 3;
+      const vecHash0 = hashes[j];
+      const vecHash1 = hashes[jNext];
+      const hash = `${vecHash0}_${vecHash1}`;
+      const reverseHash = `${vecHash1}_${vecHash0}`;
+
+      const sibling = edgeData.get(reverseHash);
+      if (sibling) {
+        const dot =
+          normal[0] * sibling.normal[0] +
+          normal[1] * sibling.normal[1] +
+          normal[2] * sibling.normal[2];
+        if (dot <= thresholdDot) {
+          const v0 = indices[j];
+          const v1 = indices[jNext];
+          pushVertex(vertices, rawPositions, v0);
+          pushVertex(vertices, rawPositions, v1);
+        }
+        edgeData.set(reverseHash, null);
+      } else if (!edgeData.has(hash)) {
+        edgeData.set(hash, {
+          index0: indices[j],
+          index1: indices[jNext],
+          normal,
+        });
+      }
     }
   }
 
-  const linePositions = new Float32Array(edgeCount * 6);
-  let writePtr = 0;
-  for (const inner of edges.values()) {
-    for (const edge of inner.values()) {
-      if (!isFeatureEdge(edge, thresholdDot)) continue;
-
-      const v1x = positions[edge.v1 * 3];
-      const v1y = positions[edge.v1 * 3 + 1];
-      const v1z = positions[edge.v1 * 3 + 2];
-      const v2x = positions[edge.v2 * 3];
-      const v2y = positions[edge.v2 * 3 + 1];
-      const v2z = positions[edge.v2 * 3 + 2];
-      linePositions[writePtr] = v1x;
-      linePositions[writePtr + 1] = v1y;
-      linePositions[writePtr + 2] = v1z;
-      linePositions[writePtr + 3] = v2x;
-      linePositions[writePtr + 4] = v2y;
-      linePositions[writePtr + 5] = v2z;
-      writePtr += 6;
-    }
+  // 未匹配边与 three 一样作为边界边输出
+  for (const edge of edgeData.values()) {
+    if (!edge) continue;
+    pushVertex(vertices, rawPositions, edge.index0);
+    pushVertex(vertices, rawPositions, edge.index1);
   }
 
   return {
-    positions: linePositions,
+    positions: new Float32Array(vertices),
     thresholdAngleDeg,
   };
 }
